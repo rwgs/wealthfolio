@@ -428,6 +428,10 @@ fn return_over(annualized_return: Decimal, deviation: Option<Decimal>) -> Option
 /// A series shorter than that denominator has no observation in the tail at
 /// all, so there is nothing to measure and the answer is `None` rather than
 /// the worst return dressed up as a quantile.
+///
+/// The tail holds `count / tail_denominator` observations, rarely a whole
+/// number. VaR is the observation the tail ends in; CVaR counts that boundary
+/// observation only for the share of it inside the tail.
 fn historical_var_cvar(
     sorted_returns: &[Decimal],
     tail_denominator: usize,
@@ -436,10 +440,12 @@ fn historical_var_cvar(
     if count < tail_denominator {
         return None;
     }
-    let tail_size = count.div_ceil(tail_denominator);
-    let tail = &sorted_returns[..tail_size];
-    let value_at_risk = *tail.last()?;
-    let conditional = arith::div(tail.iter().sum::<Decimal>(), Decimal::from(tail_size))?;
+    let whole = count / tail_denominator;
+    let tail_weight = Decimal::from(count) / Decimal::from(tail_denominator);
+    let boundary_share = tail_weight - Decimal::from(whole);
+    let value_at_risk = sorted_returns[count.div_ceil(tail_denominator) - 1];
+    let tail_sum = sorted_returns[..whole].iter().sum::<Decimal>() + boundary_share * value_at_risk;
+    let conditional = arith::div(tail_sum, tail_weight)?;
     Some((
         value_at_risk.round_dp(STORED_PRECISION),
         conditional.round_dp(STORED_PRECISION),

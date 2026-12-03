@@ -1495,6 +1495,20 @@ fn conditional_var_averages_the_whole_tail() {
 }
 
 #[test]
+fn conditional_var_counts_the_boundary_observation_by_its_share_of_the_tail() {
+    let mut returns = vec![dec!(-0.06), dec!(-0.03)];
+    returns.extend(std::iter::repeat_n(dec!(0.01), 28));
+    let samples = risk_samples_from(&returns, date("2026-01-01"));
+
+    let risk = risk_of(&samples, date("2026-01-01"));
+
+    // Thirty observations put one and a half in the 95% tail: VaR is the
+    // observation the tail ends in, and CVaR counts half of it.
+    assert_eq!(risk.var_95, Some(dec!(-0.03)));
+    assert_eq!(risk.cvar_95, Some(dec!(-0.05)));
+}
+
+#[test]
 fn each_var_level_sizes_its_own_tail() {
     let mut returns = vec![dec!(-0.08), dec!(-0.06), dec!(-0.04), dec!(-0.02)];
     returns.extend(std::iter::repeat_n(dec!(0.001), 96));
