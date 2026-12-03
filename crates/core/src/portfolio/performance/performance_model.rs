@@ -337,7 +337,9 @@ pub struct PerformanceRisk {
     /// a skewed, fat-tailed series is what makes a normal assumption optimistic.
     pub skewness: Option<Decimal>,
     pub excess_kurtosis: Option<Decimal>,
-    /// Number of return observations every figure above was computed from.
+    /// Number of return observations the VaR, CVaR, moment, and drawdown
+    /// figures above were computed from. Volatility uses the same observations
+    /// less any loss of 100% or more, which has no log return.
     pub period_count: Option<usize>,
 }
 
