@@ -404,6 +404,9 @@ pub enum QualityNote {
         date: NaiveDate,
     },
     TwrNoChain,
+    TailRiskMixedHorizons {
+        date: NaiveDate,
+    },
     AttributionIncomplete {
         #[serde(with = "crate::model::decimal_serde")]
         difference: Decimal,
@@ -507,6 +510,7 @@ impl QualityNote {
             TwrNegativeDenominator { .. } => "TWR_NEGATIVE_DENOMINATOR",
             TwrOutOfRange { .. } => "TWR_OUT_OF_RANGE",
             TwrNoChain => "TWR_NO_CHAIN",
+            TailRiskMixedHorizons { .. } => "TAIL_RISK_MIXED_HORIZONS",
             AttributionIncomplete { .. } => "ATTRIBUTION_INCOMPLETE",
             AttributionSkipped { .. } => "ATTRIBUTION_SKIPPED",
             RealizedSkipped { .. } => "REALIZED_SKIPPED",
@@ -573,6 +577,7 @@ impl fmt::Display for QualityNote {
             TwrNegativeDenominator { date } => write!(f, "TWR unavailable for {date} because the return denominator (opening value + inflow) is negative. {REVIEW}"),
             TwrOutOfRange { date } => write!(f, "TWR unavailable for {date} because the compounded return is outside the supported range."),
             TwrNoChain => f.write_str("TWR unavailable: no period starts with positive opening value and denominator of at least 1 base currency unit."),
+            TailRiskMixedHorizons { date } => write!(f, "Value at risk is not reported: the return to {date} covers more than 5 days, so the series mixes return horizons. Review missing quotes or valuations before that date."),
             AttributionIncomplete { difference, tolerance } => write!(f, "Performance attribution is incomplete for this period. Difference: {difference}; tolerance: {tolerance}. Review Health Center for possible data issues."),
             AttributionSkipped { component, activity } => write!(f, "{component} attribution skipped for activity {activity} because FX conversion failed."),
             RealizedSkipped { disposal } => write!(f, "Realized P&L attribution skipped for disposal {disposal} because FX conversion was unavailable."),
@@ -761,6 +766,7 @@ mod tests {
             TwrNegativeDenominator { date },
             TwrOutOfRange { date },
             TwrNoChain,
+            TailRiskMixedHorizons { date },
             AttributionIncomplete {
                 difference: dec!(1),
                 tolerance: dec!(0.5),
@@ -843,6 +849,7 @@ mod tests {
                 | TwrNegativeDenominator { .. }
                 | TwrOutOfRange { .. }
                 | TwrNoChain
+                | TailRiskMixedHorizons { .. }
                 | AttributionIncomplete { .. }
                 | AttributionSkipped { .. }
                 | RealizedSkipped { .. }
@@ -868,6 +875,6 @@ mod tests {
                 | MixedAttributionUnreconciled { .. } => {}
             }
         }
-        assert_eq!(all_variants.len(), 57);
+        assert_eq!(all_variants.len(), 58);
     }
 }

@@ -1537,6 +1537,117 @@ fn var_is_absent_when_no_observation_reaches_the_tail() {
     assert_eq!(risk.period_count, Some(19));
 }
 
+/// Samples dated by the periods they cover, opening on `opening_date`.
+fn spaced_samples(points: &[(Decimal, i64)], opening_date: NaiveDate) -> Vec<RiskSample> {
+    let mut date = opening_date;
+    points
+        .iter()
+        .map(|(simple_return, period_days)| {
+            date = date + chrono::Days::new(*period_days as u64);
+            RiskSample {
+                date,
+                simple_return: *simple_return,
+                period_days: *period_days,
+            }
+        })
+        .collect()
+}
+
+/// Forty returns with two in the 95% tail, each covering `period_days(index)`.
+fn forty_spaced_returns(period_days: impl Fn(usize) -> i64) -> Vec<(Decimal, i64)> {
+    (0..40)
+        .map(|index| {
+            let simple_return = match index {
+                10 => dec!(-0.05),
+                30 => dec!(-0.03),
+                _ => dec!(0.01),
+            };
+            (simple_return, period_days(index))
+        })
+        .collect()
+}
+
+#[test]
+fn var_is_withheld_when_one_observation_spans_a_gap() {
+    let opening = date("2026-01-01");
+    // One return covers six days: a missing quote, not a weekend.
+    let samples = spaced_samples(
+        &forty_spaced_returns(|index| if index == 20 { 6 } else { 1 }),
+        opening,
+    );
+
+    let risk = risk_of(&samples, opening);
+
+    assert_eq!(tail_gap(&samples), Some(samples[20].date));
+    assert_eq!(risk.var_95, None);
+    assert_eq!(risk.cvar_95, None);
+    assert_eq!(risk.var_method, None);
+    // Volatility scales by the days covered, so it still stands.
+    assert!(risk.volatility.is_some());
+}
+
+#[test]
+fn var_survives_weekends_and_an_easter_closure() {
+    let opening = date("2026-01-01");
+    // Trading days, with Good Friday and Easter Monday closed once.
+    let samples = spaced_samples(
+        &forty_spaced_returns(|index| match index {
+            17 => 5,
+            index if index % 5 == 4 => 3,
+            _ => 1,
+        }),
+        opening,
+    );
+
+    let risk = risk_of(&samples, opening);
+
+    assert_eq!(tail_gap(&samples), None);
+    assert_eq!(risk.var_95, Some(dec!(-0.03)));
+    assert_eq!(risk.cvar_95, Some(dec!(-0.04)));
+}
+
+#[test]
+fn a_price_series_with_a_gap_says_why_it_reports_no_var() {
+    let currency = Currency::parse("USD").unwrap();
+    let mut prices: Vec<(NaiveDate, Decimal)> = (0..30)
+        .map(|day| {
+            let price = if day % 2 == 0 { dec!(100) } else { dec!(101) };
+            (date("2025-01-01") + chrono::Days::new(day), price)
+        })
+        .collect();
+    prices.push((date("2025-02-10"), dec!(99)));
+
+    let result = measure_price_series("X", &currency, &prices);
+
+    assert_eq!(result.risk.var_95, None);
+    assert!(result.data_quality.not_applicable_reasons.contains(
+        &QualityNote::TailRiskMixedHorizons {
+            date: date("2025-02-10")
+        }
+    ));
+}
+
+#[test]
+fn an_account_with_a_valuation_gap_says_why_it_reports_no_var() {
+    let mut history: Vec<DailyValuation> = (0..30)
+        .map(|day| {
+            let value = if day % 2 == 0 { dec!(1000) } else { dec!(1010) };
+            let date = date("2025-01-01") + chrono::Days::new(day);
+            row(&date.to_string(), value)
+        })
+        .collect();
+    history.push(row("2025-02-10", dec!(990)));
+
+    let result = measured(&history, MeasureProfile::Full);
+
+    assert_eq!(result.risk.var_95, None);
+    assert!(result.data_quality.not_applicable_reasons.contains(
+        &QualityNote::TailRiskMixedHorizons {
+            date: date("2025-02-10")
+        }
+    ));
+}
+
 #[test]
 fn ulcer_index_weights_a_drawdown_by_its_duration() {
     let opening = date("2026-04-30");
@@ -1561,6 +1672,23 @@ fn ulcer_index_weights_a_drawdown_by_its_duration() {
     assert_eq!(short.max_drawdown, long.max_drawdown);
     assert_eq!(short.ulcer_index, Some(dec!(0.19866219)));
     assert_eq!(long.ulcer_index, Some(dec!(0.24276189)));
+}
+
+#[test]
+fn ulcer_index_counts_a_drawdown_across_a_gap_for_the_days_it_lasted() {
+    let opening = date("2026-04-30");
+    let mut daily_points = vec![(dec!(-0.1), 1)];
+    daily_points.extend(std::iter::repeat_n((Decimal::ZERO, 1), 10));
+    daily_points.push((dec!(0.2), 1));
+    // The same path with the ten flat days unquoted.
+    let gapped_points = [(dec!(-0.1), 1), (Decimal::ZERO, 10), (dec!(0.2), 1)];
+
+    let daily = risk_of(&spaced_samples(&daily_points, opening), opening);
+    let gapped = risk_of(&spaced_samples(&gapped_points, opening), opening);
+
+    // Eleven of twelve days ten percent under water, quoted or not.
+    assert_eq!(daily.ulcer_index, Some(dec!(0.09574271)));
+    assert_eq!(gapped.ulcer_index, daily.ulcer_index);
 }
 
 #[test]

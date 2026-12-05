@@ -7,7 +7,7 @@ use crate::model::*;
 use crate::value::{aggregate_scope, has_started, Window};
 
 use super::money_weighted::{money_weighted_return, opening_index, opening_money, Opening};
-use super::twr::{annualize, period_flows, risk_from_samples};
+use super::twr::{annualize, period_flows, risk_from_samples, tail_gap};
 use super::{build_result, check_window, data_quality, empty_response, MeasureInputs, RiskSample};
 
 /// A price series has no cash flows, so its time-weighted and
@@ -130,7 +130,14 @@ pub fn measure_price_series(
                 .then(|| annualize(start_date, end_date, Some(total_return)))
                 .flatten(),
         ),
-        data_quality(vec![QualityNote::SymbolPriceOnly], Vec::new(), false),
+        data_quality(
+            vec![QualityNote::SymbolPriceOnly],
+            tail_gap(&risk_samples)
+                .map(|date| QualityNote::TailRiskMixedHorizons { date })
+                .into_iter()
+                .collect(),
+            false,
+        ),
         false,
         false,
     )

@@ -16,6 +16,10 @@ use super::{
 /// estimate to report.
 const VAR_95_TAIL_DENOMINATOR: usize = 20;
 const VAR_99_TAIL_DENOMINATOR: usize = 100;
+/// The longest period one observation may cover and still share a tail with
+/// the rest: a weekend with a holiday on each side, as at Easter on exchanges
+/// closed Good Friday and Easter Monday. A longer one is a gap in the series.
+const MAX_TAIL_PERIOD_DAYS: i64 = 5;
 /// The classic Sterling adjustment. Adding it to the drawdown is the only thing
 /// that separates the Sterling ratio from Calmar.
 const STERLING_DRAWDOWN_ADJUSTMENT: Decimal = dec!(0.10);
@@ -334,10 +338,16 @@ pub(super) fn risk_from_samples(
     annualized_return: Option<Decimal>,
 ) -> Risk {
     let returns: Vec<Decimal> = samples.iter().map(|sample| sample.simple_return).collect();
-    let mut sorted_returns = returns.clone();
-    sorted_returns.sort();
-    let tail_95 = historical_var_cvar(&sorted_returns, VAR_95_TAIL_DENOMINATOR);
-    let tail_99 = historical_var_cvar(&sorted_returns, VAR_99_TAIL_DENOMINATOR);
+    let (tail_95, tail_99) = if tail_gap(samples).is_some() {
+        (None, None)
+    } else {
+        let mut sorted_returns = returns.clone();
+        sorted_returns.sort();
+        (
+            historical_var_cvar(&sorted_returns, VAR_95_TAIL_DENOMINATOR),
+            historical_var_cvar(&sorted_returns, VAR_99_TAIL_DENOMINATOR),
+        )
+    };
     let mut risk = Risk {
         volatility: volatility(samples),
         var_95: tail_95.map(|(value_at_risk, _)| value_at_risk),
@@ -361,9 +371,12 @@ pub(super) fn risk_from_samples(
     let mut trough_date = samples[0].date;
     let mut recovery_date = None;
     let mut in_max_drawdown = false;
-    // `None` once a drawdown is too deep to square: the Ulcer index is then
+    // Each squared drawdown weighted by the days its observation covers, so a
+    // drawdown counts for the time spent in it rather than the closes quoted
+    // in it. `None` once a term is too large to hold: the Ulcer index is then
     // declined, and the rest of the pass still runs.
-    let mut sum_squared_drawdown = Some(Decimal::ZERO);
+    let mut weighted_squared_drawdown = Some(Decimal::ZERO);
+    let mut covered_days: i64 = 0;
     for sample in samples {
         // A path outside the kernel range has no drawdown to report.
         let Some(next) = arith::mul(cumulative, Decimal::ONE + sample.simple_return) else {
@@ -379,9 +392,12 @@ pub(super) fn risk_from_samples(
         }
         if peak_value > Decimal::ZERO {
             let drawdown = (cumulative - peak_value) / peak_value;
-            sum_squared_drawdown = sum_squared_drawdown
-                .zip(arith::mul(drawdown, drawdown))
-                .map(|(sum, square)| sum + square);
+            let term = arith::mul(drawdown, drawdown)
+                .and_then(|square| arith::mul(square, Decimal::from(sample.period_days)));
+            weighted_squared_drawdown = weighted_squared_drawdown
+                .zip(term)
+                .and_then(|(sum, term)| sum.checked_add(term));
+            covered_days = covered_days.saturating_add(sample.period_days);
             if drawdown < max_drawdown {
                 max_drawdown = drawdown;
                 max_peak_date = peak_date;
@@ -398,9 +414,12 @@ pub(super) fn risk_from_samples(
     risk.recovery_date = recovery_date;
     risk.drawdown_duration_days = Some((duration_end - max_peak_date).num_days());
     // Every sample contributes a drawdown term: `peak_value` starts at one and
-    // only ever rises, so the guard above never skips one.
-    risk.ulcer_index = sum_squared_drawdown
-        .and_then(|sum| (sum / Decimal::from(samples.len())).sqrt())
+    // only ever rises, so the guard above never skips one. On a calendar-daily
+    // series every weight is one, and this is the plain root mean square.
+    risk.ulcer_index = weighted_squared_drawdown
+        .filter(|_| covered_days > 0)
+        .and_then(|sum| arith::div(sum, Decimal::from(covered_days)))
+        .and_then(|mean| mean.sqrt())
         .map(|value| value.round_dp(STORED_PRECISION));
     // Sharpe and Sortino take the risk-free rate as zero.
     if let Some(annualized) = annualized_return {
@@ -419,6 +438,20 @@ fn return_over(annualized_return: Decimal, deviation: Option<Decimal>) -> Option
         .filter(|deviation| !deviation.is_zero())
         .and_then(|deviation| arith::div(annualized_return, deviation))
         .map(|value| value.round_dp(STORED_PRECISION))
+}
+
+/// The first observation covering more than [`MAX_TAIL_PERIOD_DAYS`], in a
+/// series long enough to report VaR at all. Its return spans a longer horizon
+/// than the rest, so it reaches the tail more often than a day's return would:
+/// historical VaR and CVaR are withheld rather than overstated.
+pub(super) fn tail_gap(samples: &[RiskSample]) -> Option<NaiveDate> {
+    if samples.len() < VAR_95_TAIL_DENOMINATOR {
+        return None;
+    }
+    samples
+        .iter()
+        .find(|sample| sample.period_days > MAX_TAIL_PERIOD_DAYS)
+        .map(|sample| sample.date)
 }
 
 /// Historical VaR and the conditional loss beyond it, read off the sorted

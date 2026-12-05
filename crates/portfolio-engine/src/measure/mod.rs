@@ -36,7 +36,8 @@ pub use replay::{
     scope_cash_flows, ScopeCashFlows,
 };
 use twr::{
-    annualize, flow_quality_warnings, period_flows, risk_from_samples, time_weighted_returns,
+    annualize, flow_quality_warnings, period_flows, risk_from_samples, tail_gap,
+    time_weighted_returns,
 };
 
 pub(super) const DAYS_PER_YEAR: Decimal = dec!(365.25);
@@ -773,6 +774,11 @@ pub(super) fn performance_core(
     }
     warnings.extend(twr.warnings);
     let mut reasons = twr.reasons;
+    if full {
+        reasons.extend(
+            tail_gap(&risk_samples).map(|date| QualityNote::TailRiskMixedHorizons { date }),
+        );
+    }
     if holdings {
         reasons.extend(twr_reason.clone().filter(|_| start_opt.is_some()));
         reasons.extend(
