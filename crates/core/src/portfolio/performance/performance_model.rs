@@ -341,6 +341,7 @@ pub struct PerformanceRisk {
     pub var_method: Option<VarMethod>,
     /// Shape of the realised return distribution. Read beside the VaR figures:
     /// a skewed, fat-tailed series is what makes a normal assumption optimistic.
+    /// Reported only when VaR is: on daily returns, from 20 observations.
     pub skewness: Option<Decimal>,
     pub excess_kurtosis: Option<Decimal>,
     /// Number of return observations in the series the figures above were

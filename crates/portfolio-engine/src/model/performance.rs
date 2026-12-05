@@ -251,6 +251,7 @@ pub struct Risk {
     pub var_method: Option<VarMethod>,
     /// Shape of the realised return distribution. Read beside the VaR figures:
     /// a skewed, fat-tailed series is what makes a normal assumption optimistic.
+    /// Reported only when VaR is: on daily returns, from 20 observations.
     #[serde(default, with = "crate::model::decimal_serde::option")]
     pub skewness: Option<Decimal>,
     #[serde(default, with = "crate::model::decimal_serde::option")]
@@ -577,7 +578,7 @@ impl fmt::Display for QualityNote {
             TwrNegativeDenominator { date } => write!(f, "TWR unavailable for {date} because the return denominator (opening value + inflow) is negative. {REVIEW}"),
             TwrOutOfRange { date } => write!(f, "TWR unavailable for {date} because the compounded return is outside the supported range."),
             TwrNoChain => f.write_str("TWR unavailable: no period starts with positive opening value and denominator of at least 1 base currency unit."),
-            TailRiskNeedsDailyReturns { date } => write!(f, "Value at risk is measured on daily returns and is not reported: the return to {date} covers more than 5 days. Review missing quotes or valuations before that date."),
+            TailRiskNeedsDailyReturns { date } => write!(f, "Value at risk and the shape of the return distribution are measured on daily returns and are not reported: the return to {date} covers more than 5 days. Review missing quotes or valuations before that date."),
             AttributionIncomplete { difference, tolerance } => write!(f, "Performance attribution is incomplete for this period. Difference: {difference}; tolerance: {tolerance}. Review Health Center for possible data issues."),
             AttributionSkipped { component, activity } => write!(f, "{component} attribution skipped for activity {activity} because FX conversion failed."),
             RealizedSkipped { disposal } => write!(f, "Realized P&L attribution skipped for disposal {disposal} because FX conversion was unavailable."),

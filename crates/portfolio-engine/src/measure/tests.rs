@@ -1582,6 +1582,8 @@ fn var_is_withheld_when_one_observation_spans_a_gap() {
     assert_eq!(risk.var_95, None);
     assert_eq!(risk.cvar_95, None);
     assert_eq!(risk.var_method, None);
+    assert_eq!(risk.skewness, None);
+    assert_eq!(risk.excess_kurtosis, None);
     // Volatility scales by the days covered, so it still stands.
     assert!(risk.volatility.is_some());
 }
@@ -1604,6 +1606,29 @@ fn var_survives_weekends_and_an_easter_closure() {
     assert_eq!(tail_gap(&samples), None);
     assert_eq!(risk.var_95, Some(dec!(-0.03)));
     assert_eq!(risk.cvar_95, Some(dec!(-0.04)));
+    assert!(risk.skewness.is_some());
+    assert!(risk.excess_kurtosis.is_some());
+}
+
+#[test]
+fn the_moments_need_as_many_observations_as_var() {
+    let opening = date("2026-01-01");
+    let returns: Vec<Decimal> = (0..20)
+        .map(|index| match index {
+            3 => dec!(-0.05),
+            index if index % 2 == 0 => dec!(0.01),
+            _ => dec!(-0.01),
+        })
+        .collect();
+
+    let short = risk_of(&risk_samples_from(&returns[..19], opening), opening);
+    let long = risk_of(&risk_samples_from(&returns, opening), opening);
+
+    assert_eq!(short.skewness, None);
+    assert_eq!(short.excess_kurtosis, None);
+    assert!(long.var_95.is_some());
+    assert!(long.skewness.is_some());
+    assert!(long.excess_kurtosis.is_some());
 }
 
 #[test]
@@ -2041,13 +2066,10 @@ fn moments_need_enough_observations_and_some_dispersion() {
 #[test]
 fn a_return_too_large_to_square_declines_the_moments_instead_of_panicking() {
     // 10^15 sits inside the engine's range, but its deviation from the mean,
-    // squared, does not fit a Decimal.
-    let returns = [
-        dec!(1000000000000000),
-        Decimal::ZERO,
-        Decimal::ZERO,
-        Decimal::ZERO,
-    ];
+    // squared, does not fit a Decimal. Twenty observations, so the moments are
+    // asked for at all.
+    let mut returns = vec![dec!(1000000000000000)];
+    returns.extend(std::iter::repeat_n(Decimal::ZERO, 19));
     let samples = risk_samples_from(&returns, date("2026-01-01"));
 
     let risk = risk_of(&samples, date("2026-01-01"));
@@ -2056,7 +2078,7 @@ fn a_return_too_large_to_square_declines_the_moments_instead_of_panicking() {
     assert_eq!(risk.excess_kurtosis, None);
     // The figures that can be measured still are.
     assert_eq!(risk.max_drawdown, Some(Decimal::ZERO));
-    assert_eq!(risk.period_count, Some(4));
+    assert_eq!(risk.period_count, Some(20));
 }
 
 #[test]

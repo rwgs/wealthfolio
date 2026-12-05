@@ -338,15 +338,20 @@ pub(super) fn risk_from_samples(
     annualized_return: Option<Decimal>,
 ) -> Risk {
     let returns: Vec<Decimal> = samples.iter().map(|sample| sample.simple_return).collect();
-    let (tail_95, tail_99) = if tail_gap(samples).is_some() {
-        (None, None)
-    } else {
+    // VaR and the shape read beside it come only from a daily series long
+    // enough to put an observation in the 95% tail: a longer return fattens
+    // the tails and shifts the skew by its horizon alone, and fewer
+    // observations leave the moments mostly noise.
+    let daily_tail = samples.len() >= VAR_95_TAIL_DENOMINATOR && tail_gap(samples).is_none();
+    let (tail_95, tail_99) = if daily_tail {
         let mut sorted_returns = returns.clone();
         sorted_returns.sort();
         (
             historical_var_cvar(&sorted_returns, VAR_95_TAIL_DENOMINATOR),
             historical_var_cvar(&sorted_returns, VAR_99_TAIL_DENOMINATOR),
         )
+    } else {
+        (None, None)
     };
     let mut risk = Risk {
         volatility: volatility(samples),
@@ -355,8 +360,8 @@ pub(super) fn risk_from_samples(
         cvar_95: tail_95.map(|(_, conditional)| conditional),
         cvar_99: tail_99.map(|(_, conditional)| conditional),
         var_method: (tail_95.is_some() || tail_99.is_some()).then_some(VarMethod::Historical),
-        skewness: skewness(&returns),
-        excess_kurtosis: excess_kurtosis(&returns),
+        skewness: daily_tail.then(|| skewness(&returns)).flatten(),
+        excess_kurtosis: daily_tail.then(|| excess_kurtosis(&returns)).flatten(),
         period_count: Some(returns.len()),
         ..Risk::default()
     };
@@ -452,7 +457,8 @@ fn return_over(annualized_return: Decimal, deviation: Option<Decimal>) -> Option
 /// on daily returns only, so every figure reported carries the same one-day
 /// horizon. A longer return reaches the tail more often than a day's would,
 /// so with one in the series they are withheld rather than overstated; an
-/// evenly spaced weekly series has none to report either.
+/// evenly spaced weekly series has none to report either. Skewness and excess
+/// kurtosis are withheld with them.
 pub(super) fn tail_gap(samples: &[RiskSample]) -> Option<NaiveDate> {
     if samples.len() < VAR_95_TAIL_DENOMINATOR {
         return None;
