@@ -11,6 +11,15 @@ use super::{
     MIN_RETURN_BASE,
 };
 
+/// One in every `N` observations falls in the tail at each VaR confidence level,
+/// so a series shorter than `N` has no observation there and no historical
+/// estimate to report.
+const VAR_95_TAIL_DENOMINATOR: usize = 20;
+const VAR_99_TAIL_DENOMINATOR: usize = 100;
+/// The classic Sterling adjustment. Adding it to the drawdown is the only thing
+/// that separates the Sterling ratio from Calmar.
+const STERLING_DRAWDOWN_ADJUSTMENT: Decimal = dec!(0.10);
+
 /// Each day's external flow as the value stage stamped it, with its
 /// provenance: measure infers nothing from stored rows.
 pub(super) fn period_flows(history: &[DailyValuation]) -> Vec<PeriodFlow> {
@@ -316,7 +325,7 @@ fn downside_deviation(samples: &[RiskSample]) -> Option<Decimal> {
 }
 
 /// `annualized_return` is the annualised return the caller reports for the
-/// same window. Calmar, Sharpe and Sortino divide it, so they agree with it
+/// same window. Calmar, Sterling, Sharpe and Sortino divide it, so they agree with it
 /// and are absent whenever it is: when the return is unknown, or the window
 /// is too short to annualise.
 pub(super) fn risk_from_samples(
@@ -324,9 +333,21 @@ pub(super) fn risk_from_samples(
     opening_date: Option<NaiveDate>,
     annualized_return: Option<Decimal>,
 ) -> Risk {
+    let returns: Vec<Decimal> = samples.iter().map(|sample| sample.simple_return).collect();
+    let mut sorted_returns = returns.clone();
+    sorted_returns.sort();
+    let tail_95 = historical_var_cvar(&sorted_returns, VAR_95_TAIL_DENOMINATOR);
+    let tail_99 = historical_var_cvar(&sorted_returns, VAR_99_TAIL_DENOMINATOR);
     let mut risk = Risk {
         volatility: volatility(samples),
-        period_count: Some(samples.len()),
+        var_95: tail_95.map(|(value_at_risk, _)| value_at_risk),
+        var_99: tail_99.map(|(value_at_risk, _)| value_at_risk),
+        cvar_95: tail_95.map(|(_, conditional)| conditional),
+        cvar_99: tail_99.map(|(_, conditional)| conditional),
+        var_method: (tail_95.is_some() || tail_99.is_some()).then_some(VarMethod::Historical),
+        skewness: skewness(&returns),
+        excess_kurtosis: excess_kurtosis(&returns),
+        period_count: Some(returns.len()),
         ..Risk::default()
     };
     if samples.is_empty() {
@@ -340,6 +361,9 @@ pub(super) fn risk_from_samples(
     let mut trough_date = samples[0].date;
     let mut recovery_date = None;
     let mut in_max_drawdown = false;
+    // `None` once a drawdown is too deep to square: the Ulcer index is then
+    // declined, and the rest of the pass still runs.
+    let mut sum_squared_drawdown = Some(Decimal::ZERO);
     for sample in samples {
         // A path outside the kernel range has no drawdown to report.
         let Some(next) = arith::mul(cumulative, Decimal::ONE + sample.simple_return) else {
@@ -355,6 +379,9 @@ pub(super) fn risk_from_samples(
         }
         if peak_value > Decimal::ZERO {
             let drawdown = (cumulative - peak_value) / peak_value;
+            sum_squared_drawdown = sum_squared_drawdown
+                .zip(arith::mul(drawdown, drawdown))
+                .map(|(sum, square)| sum + square);
             if drawdown < max_drawdown {
                 max_drawdown = drawdown;
                 max_peak_date = peak_date;
@@ -370,9 +397,16 @@ pub(super) fn risk_from_samples(
     risk.trough_date = Some(trough_date);
     risk.recovery_date = recovery_date;
     risk.drawdown_duration_days = Some((duration_end - max_peak_date).num_days());
+    // Every sample contributes a drawdown term: `peak_value` starts at one and
+    // only ever rises, so the guard above never skips one.
+    risk.ulcer_index = sum_squared_drawdown
+        .and_then(|sum| (sum / Decimal::from(samples.len())).sqrt())
+        .map(|value| value.round_dp(STORED_PRECISION));
     // Sharpe and Sortino take the risk-free rate as zero.
     if let Some(annualized) = annualized_return {
-        risk.calmar_ratio = calmar_ratio(annualized, max_drawdown);
+        let (calmar, sterling) = drawdown_ratios(annualized, max_drawdown);
+        risk.calmar_ratio = calmar;
+        risk.sterling_ratio = sterling;
         risk.sharpe_ratio = return_over(annualized, risk.volatility);
         risk.sortino_ratio = return_over(annualized, downside_deviation(samples));
     }
@@ -387,12 +421,114 @@ fn return_over(annualized_return: Decimal, deviation: Option<Decimal>) -> Option
         .map(|value| value.round_dp(STORED_PRECISION))
 }
 
-/// Annualised return over the depth of the maximum drawdown; undefined
-/// without a drawdown to divide by.
-fn calmar_ratio(annualized_return: Decimal, max_drawdown: Decimal) -> Option<Decimal> {
+/// Historical VaR and the conditional loss beyond it, read off the sorted
+/// return series. `tail_denominator` is the reciprocal of the tail
+/// probability - 20 for 95%, 100 for 99%.
+///
+/// A series shorter than that denominator has no observation in the tail at
+/// all, so there is nothing to measure and the answer is `None` rather than
+/// the worst return dressed up as a quantile.
+fn historical_var_cvar(
+    sorted_returns: &[Decimal],
+    tail_denominator: usize,
+) -> Option<(Decimal, Decimal)> {
+    let count = sorted_returns.len();
+    if count < tail_denominator {
+        return None;
+    }
+    let tail_size = count.div_ceil(tail_denominator);
+    let tail = &sorted_returns[..tail_size];
+    let value_at_risk = *tail.last()?;
+    let conditional = arith::div(tail.iter().sum::<Decimal>(), Decimal::from(tail_size))?;
+    Some((
+        value_at_risk.round_dp(STORED_PRECISION),
+        conditional.round_dp(STORED_PRECISION),
+    ))
+}
+
+/// Calmar and Sterling, both annualised return over drawdown depth. Calmar is
+/// undefined without a drawdown to divide by; Sterling stays defined because
+/// its adjustment keeps the denominator away from zero.
+fn drawdown_ratios(
+    annualized_return: Decimal,
+    max_drawdown: Decimal,
+) -> (Option<Decimal>, Option<Decimal>) {
     let depth = max_drawdown.abs();
-    (!depth.is_zero())
+    let calmar = (!depth.is_zero())
         .then(|| arith::div(annualized_return, depth))
         .flatten()
-        .map(|value| value.round_dp(STORED_PRECISION))
+        .map(|value| value.round_dp(STORED_PRECISION));
+    let sterling = arith::div(annualized_return, depth + STERLING_DRAWDOWN_ADJUSTMENT)
+        .map(|value| value.round_dp(STORED_PRECISION));
+    (calmar, sterling)
+}
+
+/// Sample standard deviation of the raw returns, on an n-1 divisor. `None` for
+/// a flat series, where the standardised moments below have nothing to divide
+/// by, and for one whose deviations are too wide to square.
+fn sample_standard_deviation(returns: &[Decimal], mean: Decimal) -> Option<Decimal> {
+    if returns.len() < 2 {
+        return None;
+    }
+    let sum_squared_diff = returns.iter().try_fold(Decimal::ZERO, |sum, value| {
+        let diff = *value - mean;
+        arith::mul(diff, diff).map(|square| sum + square)
+    })?;
+    let variance = sum_squared_diff / (Decimal::from(returns.len()) - Decimal::ONE);
+    if variance.is_sign_negative() {
+        return None;
+    }
+    let deviation = variance.sqrt()?;
+    (!deviation.is_zero()).then_some(deviation)
+}
+
+/// Sum of the standardised deviations raised to `power`. Checked throughout:
+/// a near-flat series with one outlier produces a large standardised value,
+/// and the fourth power of one can leave the range a `Decimal` holds.
+fn standardized_moment_sum(
+    returns: &[Decimal],
+    mean: Decimal,
+    deviation: Decimal,
+    power: u32,
+) -> Option<Decimal> {
+    returns.iter().try_fold(Decimal::ZERO, |acc, value| {
+        let standardized = (*value - mean).checked_div(deviation)?;
+        let mut term = Decimal::ONE;
+        for _ in 0..power {
+            term = term.checked_mul(standardized)?;
+        }
+        acc.checked_add(term)
+    })
+}
+
+/// Sample skewness, adjusted Fisher-Pearson - the estimator Excel `SKEW`
+/// reports, chosen to match the n-1 divisor volatility uses.
+pub(super) fn skewness(returns: &[Decimal]) -> Option<Decimal> {
+    if returns.len() < 3 {
+        return None;
+    }
+    let count = Decimal::from(returns.len());
+    let mean = returns.iter().sum::<Decimal>() / count;
+    let deviation = sample_standard_deviation(returns, mean)?;
+    let cubed = standardized_moment_sum(returns, mean, deviation, 3)?;
+    let factor = count / ((count - Decimal::ONE) * (count - dec!(2)));
+    Some((factor * cubed).round_dp(STORED_PRECISION))
+}
+
+/// Sample excess kurtosis, matching Excel `KURT`. Already net of the 3.0 a
+/// normal distribution carries, so zero means normal-tailed and positive
+/// means a normal tail assumption is optimistic.
+pub(super) fn excess_kurtosis(returns: &[Decimal]) -> Option<Decimal> {
+    if returns.len() < 4 {
+        return None;
+    }
+    let count = Decimal::from(returns.len());
+    let mean = returns.iter().sum::<Decimal>() / count;
+    let deviation = sample_standard_deviation(returns, mean)?;
+    let quartic = standardized_moment_sum(returns, mean, deviation, 4)?;
+    let scale = (count * (count + Decimal::ONE))
+        / ((count - Decimal::ONE) * (count - dec!(2)) * (count - dec!(3)));
+    let normal_correction = (dec!(3) * (count - Decimal::ONE) * (count - Decimal::ONE))
+        / ((count - dec!(2)) * (count - dec!(3)));
+    Some((scale * quartic - normal_correction).round_dp(STORED_PRECISION))
 }
