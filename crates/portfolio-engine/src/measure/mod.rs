@@ -776,7 +776,7 @@ pub(super) fn performance_core(
     let mut reasons = twr.reasons;
     if full {
         reasons.extend(
-            tail_gap(&risk_samples).map(|date| QualityNote::TailRiskMixedHorizons { date }),
+            tail_gap(&risk_samples).map(|date| QualityNote::TailRiskNeedsDailyReturns { date }),
         );
     }
     if holdings {

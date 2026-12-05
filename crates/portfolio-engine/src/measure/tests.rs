@@ -1607,6 +1607,23 @@ fn var_survives_weekends_and_an_easter_closure() {
 }
 
 #[test]
+fn var_is_read_on_daily_returns_only() {
+    let opening = date("2026-01-01");
+    // An evenly spaced weekly series, and one switching from weekly to daily
+    // quotes halfway: neither has a one-day horizon throughout.
+    let weekly = spaced_samples(&forty_spaced_returns(|_| 7), opening);
+    let switched = spaced_samples(
+        &forty_spaced_returns(|index| if index < 20 { 7 } else { 1 }),
+        opening,
+    );
+
+    assert_eq!(tail_gap(&weekly), Some(weekly[0].date));
+    assert_eq!(risk_of(&weekly, opening).var_95, None);
+    assert_eq!(tail_gap(&switched), Some(switched[0].date));
+    assert_eq!(risk_of(&switched, opening).var_95, None);
+}
+
+#[test]
 fn a_price_series_with_a_gap_says_why_it_reports_no_var() {
     let currency = Currency::parse("USD").unwrap();
     let mut prices: Vec<(NaiveDate, Decimal)> = (0..30)
@@ -1621,7 +1638,7 @@ fn a_price_series_with_a_gap_says_why_it_reports_no_var() {
 
     assert_eq!(result.risk.var_95, None);
     assert!(result.data_quality.not_applicable_reasons.contains(
-        &QualityNote::TailRiskMixedHorizons {
+        &QualityNote::TailRiskNeedsDailyReturns {
             date: date("2025-02-10")
         }
     ));
@@ -1642,7 +1659,7 @@ fn an_account_with_a_valuation_gap_says_why_it_reports_no_var() {
 
     assert_eq!(result.risk.var_95, None);
     assert!(result.data_quality.not_applicable_reasons.contains(
-        &QualityNote::TailRiskMixedHorizons {
+        &QualityNote::TailRiskNeedsDailyReturns {
             date: date("2025-02-10")
         }
     ));
@@ -1689,6 +1706,18 @@ fn ulcer_index_counts_a_drawdown_across_a_gap_for_the_days_it_lasted() {
     // Eleven of twelve days ten percent under water, quoted or not.
     assert_eq!(daily.ulcer_index, Some(dec!(0.09574271)));
     assert_eq!(gapped.ulcer_index, daily.ulcer_index);
+}
+
+#[test]
+fn ulcer_index_holds_a_drawdown_over_the_days_a_market_is_shut() {
+    // Thursday 100, Friday 80, Monday 100: the weekend is spent 20% under
+    // water, so three of the four days are, not one.
+    let opening = date("2026-03-05");
+    let samples = spaced_samples(&[(dec!(-0.2), 1), (dec!(0.25), 3)], opening);
+
+    let risk = risk_of(&samples, opening);
+
+    assert_eq!(risk.ulcer_index, Some(dec!(0.17320508)));
 }
 
 #[test]

@@ -133,7 +133,7 @@ pub fn measure_price_series(
         data_quality(
             vec![QualityNote::SymbolPriceOnly],
             tail_gap(&risk_samples)
-                .map(|date| QualityNote::TailRiskMixedHorizons { date })
+                .map(|date| QualityNote::TailRiskNeedsDailyReturns { date })
                 .into_iter()
                 .collect(),
             false,

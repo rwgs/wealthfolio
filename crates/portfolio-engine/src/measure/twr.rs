@@ -16,10 +16,10 @@ use super::{
 /// estimate to report.
 const VAR_95_TAIL_DENOMINATOR: usize = 20;
 const VAR_99_TAIL_DENOMINATOR: usize = 100;
-/// The longest period one observation may cover and still share a tail with
-/// the rest: a weekend with a holiday on each side, as at Easter on exchanges
-/// closed Good Friday and Easter Monday. A longer one is a gap in the series.
-const MAX_TAIL_PERIOD_DAYS: i64 = 5;
+/// The longest period a daily observation may cover: a weekend with a holiday
+/// on each side, as at Easter on exchanges closed Good Friday and Easter
+/// Monday. A longer one is a gap in the series, or a coarser series.
+const MAX_DAILY_PERIOD_DAYS: i64 = 5;
 /// The classic Sterling adjustment. Adding it to the drawdown is the only thing
 /// that separates the Sterling ratio from Calmar.
 const STERLING_DRAWDOWN_ADJUSTMENT: Decimal = dec!(0.10);
@@ -371,12 +371,15 @@ pub(super) fn risk_from_samples(
     let mut trough_date = samples[0].date;
     let mut recovery_date = None;
     let mut in_max_drawdown = false;
-    // Each squared drawdown weighted by the days its observation covers, so a
-    // drawdown counts for the time spent in it rather than the closes quoted
-    // in it. `None` once a term is too large to hold: the Ulcer index is then
+    // Squared drawdowns weighted by the days spent in them, so a drawdown
+    // counts for its time under water rather than the closes quoted in it.
+    // Each close counts for its own day; the days before it with no close
+    // carry the previous close's drawdown, as a price holds while a market is
+    // shut. `None` once a term is too large to hold: the Ulcer index is then
     // declined, and the rest of the pass still runs.
     let mut weighted_squared_drawdown = Some(Decimal::ZERO);
     let mut covered_days: i64 = 0;
+    let mut previous_drawdown = Decimal::ZERO;
     for sample in samples {
         // A path outside the kernel range has no drawdown to report.
         let Some(next) = arith::mul(cumulative, Decimal::ONE + sample.simple_return) else {
@@ -392,12 +395,16 @@ pub(super) fn risk_from_samples(
         }
         if peak_value > Decimal::ZERO {
             let drawdown = (cumulative - peak_value) / peak_value;
-            let term = arith::mul(drawdown, drawdown)
-                .and_then(|square| arith::mul(square, Decimal::from(sample.period_days)));
+            let unquoted_days = (sample.period_days - 1).max(0);
+            let term = arith::mul(previous_drawdown, previous_drawdown)
+                .and_then(|carried| arith::mul(carried, Decimal::from(unquoted_days)))
+                .zip(arith::mul(drawdown, drawdown))
+                .and_then(|(carried, own)| carried.checked_add(own));
             weighted_squared_drawdown = weighted_squared_drawdown
                 .zip(term)
                 .and_then(|(sum, term)| sum.checked_add(term));
-            covered_days = covered_days.saturating_add(sample.period_days);
+            covered_days = covered_days.saturating_add(1 + unquoted_days);
+            previous_drawdown = drawdown;
             if drawdown < max_drawdown {
                 max_drawdown = drawdown;
                 max_peak_date = peak_date;
@@ -440,17 +447,19 @@ fn return_over(annualized_return: Decimal, deviation: Option<Decimal>) -> Option
         .map(|value| value.round_dp(STORED_PRECISION))
 }
 
-/// The first observation covering more than [`MAX_TAIL_PERIOD_DAYS`], in a
-/// series long enough to report VaR at all. Its return spans a longer horizon
-/// than the rest, so it reaches the tail more often than a day's return would:
-/// historical VaR and CVaR are withheld rather than overstated.
+/// The first observation covering more than [`MAX_DAILY_PERIOD_DAYS`], in a
+/// series long enough to report VaR at all. Historical VaR and CVaR are read
+/// on daily returns only, so every figure reported carries the same one-day
+/// horizon. A longer return reaches the tail more often than a day's would,
+/// so with one in the series they are withheld rather than overstated; an
+/// evenly spaced weekly series has none to report either.
 pub(super) fn tail_gap(samples: &[RiskSample]) -> Option<NaiveDate> {
     if samples.len() < VAR_95_TAIL_DENOMINATOR {
         return None;
     }
     samples
         .iter()
-        .find(|sample| sample.period_days > MAX_TAIL_PERIOD_DAYS)
+        .find(|sample| sample.period_days > MAX_DAILY_PERIOD_DAYS)
         .map(|sample| sample.date)
 }
 
