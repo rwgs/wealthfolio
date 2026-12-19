@@ -275,6 +275,10 @@ pub struct Risk {
     pub sharpe_unavailable_reason: Option<RatioNote>,
     #[serde(default)]
     pub sortino_unavailable_reason: Option<RatioNote>,
+    /// Why Sterling is absent: only ever the annualised return's reason, since
+    /// its adjustment keeps the denominator off zero.
+    #[serde(default)]
+    pub sterling_unavailable_reason: Option<RatioNote>,
     /// Number of return observations in the series the figures above were
     /// computed from. Volatility, and so Sharpe and Sortino, use the same
     /// observations less any loss of 100% or more, which has no log return.

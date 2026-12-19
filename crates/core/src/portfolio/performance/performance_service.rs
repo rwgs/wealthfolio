@@ -955,6 +955,7 @@ pub fn from_kernel(result: engine::model::PerformanceResult) -> PerformanceResul
             calmar_unavailable_reason: result.risk.calmar_unavailable_reason.map(ratio_note),
             sharpe_unavailable_reason: result.risk.sharpe_unavailable_reason.map(ratio_note),
             sortino_unavailable_reason: result.risk.sortino_unavailable_reason.map(ratio_note),
+            sterling_unavailable_reason: result.risk.sterling_unavailable_reason.map(ratio_note),
             period_count: result.risk.period_count,
         },
         data_quality: PerformanceDataQuality {

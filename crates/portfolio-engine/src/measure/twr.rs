@@ -492,6 +492,7 @@ pub(super) fn risk_from_samples(
             risk.calmar_unavailable_reason = Some(note);
             risk.sharpe_unavailable_reason = Some(note);
             risk.sortino_unavailable_reason = Some(note);
+            risk.sterling_unavailable_reason = Some(note);
             return risk;
         }
     };

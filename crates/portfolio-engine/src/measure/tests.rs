@@ -1866,6 +1866,7 @@ fn calmar_is_absent_without_a_drawdown_to_divide_by() {
     assert_eq!(risk.sortino_ratio, None);
     // Sterling stays defined: its adjustment keeps the denominator off zero.
     assert_eq!(risk.sterling_ratio, Some(Decimal::ZERO));
+    assert_eq!(risk.sterling_unavailable_reason, None);
     assert_eq!(
         ratio_reasons(&risk),
         [
@@ -1899,6 +1900,10 @@ fn drawdown_ratios_need_a_window_long_enough_to_annualize() {
     assert_eq!(risk.sortino_ratio, None);
     assert_eq!(risk.sterling_ratio, None);
     assert_eq!(ratio_reasons(&risk), [Some(RatioNote::UnderAYear); 3]);
+    assert_eq!(
+        risk.sterling_unavailable_reason,
+        Some(RatioNote::UnderAYear)
+    );
 }
 
 #[test]
@@ -2431,6 +2436,11 @@ fn price_series_ratios_are_withheld_when_a_bad_close_breaks_the_samples() {
     assert_eq!(
         ratio_reasons(&result.risk),
         [Some(RatioNote::IncompleteHistory); 3]
+    );
+    assert_eq!(result.risk.sterling_ratio, None);
+    assert_eq!(
+        result.risk.sterling_unavailable_reason,
+        Some(RatioNote::IncompleteHistory)
     );
 }
 
