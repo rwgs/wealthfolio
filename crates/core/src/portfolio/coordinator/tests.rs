@@ -1401,6 +1401,77 @@ async fn a_running_job_is_not_reported_as_stale_history() {
     assert!(!harness.coordinator.stale_accounts().unwrap().is_empty());
 }
 
+/// #1367: a normal day advance and a forced recalculation must both convert
+/// 22,125 pence to GBP 221.25 before translating to the EUR reporting currency.
+#[tokio::test]
+async fn issue_1367_london_etf_day_advance_matches_full_recalculation() {
+    let scenario: Scenario = serde_yaml::from_str(
+        r#"
+id: GBP-DAY-ADVANCE
+title: CUKX is quoted in pence
+policy: { base_currency: EUR, timezone: UTC, as_of: 2026-07-27 }
+accounts:
+  - { id: broker, currency: GBP }
+assets:
+  - { id: cukx, quote_ccy: GBp }
+activities:
+  - { id: dep, account: broker, type: DEPOSIT, date: 2026-07-27T09:00:00Z, amount: 220 }
+  - { id: buy, account: broker, type: BUY, date: 2026-07-27T10:00:00Z, asset: cukx, quantity: 1, unit_price: 220, amount: 220 }
+quotes:
+  - { asset: cukx, day: 2026-07-27, close: 22000, currency: GBp, source: YAHOO }
+fx_rates:
+  - { from: GBP, to: EUR, day: 2026-07-27, rate: 1.2 }
+"#,
+    )
+    .unwrap();
+    scenario.validate().unwrap();
+    let facts = scenario.facts();
+    let tomorrow = facts.as_of + chrono::Duration::days(1);
+    let previous = facts.quotes[0].clone();
+    let h = harness(facts).await;
+    h.coordinator
+        .run_job(request(), &SilentObserver)
+        .await
+        .unwrap();
+    assert_eq!(h.rows("broker")[0].investment_market_value, dec!(220));
+    crate::utils::clock::set_frozen(as_of_instant(tomorrow, "UTC"));
+    h.add_quotes(vec![Quote {
+        id: "overnight".into(),
+        timestamp: previous.timestamp + chrono::Duration::days(1),
+        close: dec!(22125),
+        ..previous
+    }]);
+    let update = h
+        .coordinator
+        .try_update_all(MarketSyncMode::None, &SilentObserver)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan_of(&update, "broker"),
+        Some(RebuildPlan::Revalue { from: tomorrow })
+    );
+    let incremental = h.rows("broker").pop().unwrap();
+    let full = h
+        .coordinator
+        .run_job(
+            PortfolioJobRequest {
+                force_full: true,
+                ..request()
+            },
+            &SilentObserver,
+        )
+        .await
+        .unwrap();
+    assert!(full.failures.is_empty(), "{:?}", full.failures);
+    let rebuilt = h.rows("broker").pop().unwrap();
+    for row in [incremental, rebuilt] {
+        assert_eq!(row.valuation_date, tomorrow);
+        assert_eq!(row.investment_market_value, dec!(221.25));
+        assert_eq!(row.investment_market_value_base, dec!(265.50));
+        assert_eq!(row.total_value_base, dec!(265.50));
+    }
+}
+
 #[tokio::test]
 async fn a_new_day_revalues_only_the_new_day() {
     let scenario = scenario("NOM-TRADE-01");
@@ -1833,6 +1904,7 @@ async fn scope_reads(
         h.sources.clone(),
         h.valuation_repo.clone(),
         h.lot_repo.clone(),
+        Arc::new(InMemorySettings::default()),
     )
     .calculate_performance_summary_for_accounts(
         "portfolio",
@@ -1873,6 +1945,7 @@ async fn a_benchmark_says_why_it_could_not_replay_the_accounts_money() {
             h.sources.clone(),
             h.valuation_repo.clone(),
             h.lot_repo.clone(),
+            Arc::new(InMemorySettings::default()),
         )
         .calculate_symbol_performance_replayed("msft", day(2), day(16), &accounts)
         .await
@@ -1969,6 +2042,106 @@ async fn a_benchmark_says_why_it_could_not_replay_the_accounts_money() {
             .as_deref(),
         Some("BENCHMARK_REPLAY_UNAVAILABLE")
     );
+}
+
+/// Sharpe and Sortino measure the return above the risk-free rate set for the
+/// base currency, read at each measurement: an account's, and a benchmark's
+/// quoted in the base currency. A benchmark quoted in another has none, and
+/// says why.
+#[tokio::test]
+async fn sharpe_and_sortino_measure_against_the_base_currencys_risk_free_rate() {
+    use crate::portfolio::performance::{
+        PerformanceResult, PerformanceService, PerformanceServiceTrait, RiskRatioNote,
+    };
+    use crate::settings::{SettingsServiceTrait, RISK_FREE_RATE_PERCENT_KEY};
+    use chrono::TimeZone;
+
+    let mut facts = scenario("NOM-TRADE-01").facts();
+    // A year of weekly msft closes before the scenario's, rising and falling,
+    // so the benchmark has a yearly return and ratios.
+    let template = facts.quotes[0].clone();
+    let first_week = chrono::Utc
+        .with_ymd_and_hms(2024, 1, 5, 0, 0, 0)
+        .single()
+        .expect("valid date");
+    for week in 0..52u32 {
+        let mut quote = template.clone();
+        quote.id = format!("msft-2024-week-{week}");
+        quote.timestamp = first_week + chrono::Duration::weeks(week.into());
+        quote.close = Decimal::from(80 + (week % 4) * 5 + week / 4);
+        facts.quotes.push(quote);
+    }
+    let h = harness(facts).await;
+    h.coordinator
+        .run_job(request(), &SilentObserver)
+        .await
+        .unwrap();
+    let settings = Arc::new(InMemorySettings::default());
+    let service = PerformanceService::new(
+        h.base_currency.clone(),
+        h.timezone.clone(),
+        h.sources.clone(),
+        h.valuation_repo.clone(),
+        h.lot_repo.clone(),
+        settings.clone(),
+    );
+    let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d);
+    let end = day(2025, 1, 16);
+    let msft = || {
+        service.calculate_performance_history("symbol", "msft", day(2024, 1, 5), end, None, None)
+    };
+    let account = || {
+        service.calculate_performance_history("account", "acc-1", day(2025, 1, 2), end, None, None)
+    };
+    let excess_over_volatility = |result: &PerformanceResult| {
+        let annualized = result.returns.twr.annualized.expect("a year of closes");
+        let rate = result.risk.risk_free_rate.unwrap_or_default();
+        (annualized - rate) / result.risk.volatility.expect("closes that move")
+    };
+
+    // No rate: 0%, as before.
+    let plain = msft().await.unwrap();
+    assert_eq!(plain.risk.risk_free_rate, None);
+    let sharpe = plain.risk.sharpe_ratio.expect("a year of closes");
+    assert!((sharpe - excess_over_volatility(&plain)).abs() < dec!(0.000001));
+
+    settings
+        .set_setting_value(RISK_FREE_RATE_PERCENT_KEY, "4")
+        .await
+        .unwrap();
+
+    // The base is CAD and msft is quoted in USD: the CAD rate says nothing
+    // about what USD cash earns.
+    let other = msft().await.unwrap();
+    assert_eq!(other.risk.risk_free_rate, Some(dec!(0.04)));
+    assert_eq!(other.risk.sharpe_ratio, None);
+    assert_eq!(other.risk.sortino_ratio, None);
+    assert_eq!(
+        other.risk.sharpe_unavailable_reason,
+        Some(RiskRatioNote::OtherCurrency)
+    );
+    assert_eq!(
+        other.risk.sortino_unavailable_reason,
+        Some(RiskRatioNote::OtherCurrency)
+    );
+    assert!(other.risk.calmar_ratio.is_some());
+    // The account is measured in CAD, so it is asked to use the rate; two
+    // weeks are too short for the ratios themselves.
+    let held = account().await.unwrap();
+    assert_eq!(held.risk.risk_free_rate, Some(dec!(0.04)));
+    assert_eq!(
+        held.risk.sharpe_unavailable_reason,
+        Some(RiskRatioNote::UnderAYear)
+    );
+
+    // With a USD base, the rate is for msft's currency.
+    *h.base_currency.write().unwrap() = "USD".to_string();
+    let same = msft().await.unwrap();
+    assert_eq!(same.risk.risk_free_rate, Some(dec!(0.04)));
+    let sharpe = same.risk.sharpe_ratio.expect("a rate for msft's currency");
+    assert!((sharpe - excess_over_volatility(&same)).abs() < dec!(0.000001));
+    assert!(sharpe < plain.risk.sharpe_ratio.unwrap());
+    assert!(same.risk.sortino_ratio < plain.risk.sortino_ratio);
 }
 
 /// A holdings account without a snapshot has not started: the portfolio
@@ -2915,6 +3088,7 @@ async fn read_differences(
         harness.sources.clone(),
         harness.valuation_repo.clone(),
         harness.lot_repo.clone(),
+        Arc::new(InMemorySettings::default()),
     );
     let all_rows: Vec<_> = reference.valuations.values().flatten().cloned().collect();
     let series = rows::stored_series(&all_rows);
@@ -3037,22 +3211,40 @@ async fn read_differences(
             .iter()
             .map(|a| engine::model::AccountId::new(a.as_str()))
             .collect();
-        compare(
-            "portfolio".to_string(),
-            service
-                .calculate_performance_summary_for_accounts(
-                    "portfolio",
-                    accounts,
-                    "",
-                    &modes,
-                    &types,
-                    None,
-                    None,
-                    PerformanceSummaryProfile::Full,
-                )
-                .await,
-            engine::measure_scope(&inputs, "portfolio", &scope, window, full, false),
-        );
+        let bounded = engine::Window {
+            start: range.end.checked_sub_signed(chrono::Duration::days(7)),
+            end: Some(range.end),
+        };
+        for (profile, kernel_profile, period) in [
+            (PerformanceSummaryProfile::Full, full, window),
+            (
+                PerformanceSummaryProfile::Summary,
+                engine::MeasureProfile::Summary,
+                bounded,
+            ),
+            (
+                PerformanceSummaryProfile::Dashboard,
+                engine::MeasureProfile::Dashboard,
+                bounded,
+            ),
+        ] {
+            compare(
+                format!("portfolio {profile:?}"),
+                service
+                    .calculate_performance_summary_for_accounts(
+                        "portfolio",
+                        accounts,
+                        "",
+                        &modes,
+                        &types,
+                        period.start,
+                        period.end,
+                        profile,
+                    )
+                    .await,
+                engine::measure_scope(&inputs, "portfolio", &scope, period, kernel_profile, false),
+            );
+        }
     }
     found
 }
@@ -3147,10 +3339,8 @@ async fn the_app_matches_one_kernel_run_on_every_scenario() {
 
 #[tokio::test]
 async fn the_app_matches_one_kernel_run_on_generated_scenarios() {
-    use crate::test_support::generate::{generated_count, scenario_yaml};
     let mut found = Vec::new();
-    for seed in 0..generated_count() {
-        let yaml = scenario_yaml(seed);
+    for (seed, yaml) in crate::test_support::generate::scenario_yamls().enumerate() {
         let scenario: Scenario =
             serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         scenario
@@ -3302,6 +3492,104 @@ fn release_when_started(
     })
 }
 
+/// A 4% risk-free rate whose read waits at `gate`, to see where it runs.
+struct GatedSettings(Arc<GatedValuations>);
+
+#[async_trait]
+impl crate::settings::SettingsServiceTrait for GatedSettings {
+    fn get_settings(&self) -> Result<crate::settings::Settings> {
+        unimplemented!("performance reads take single settings")
+    }
+    async fn update_settings(&self, _: &crate::settings::SettingsUpdate) -> Result<()> {
+        unimplemented!("performance reads write no settings")
+    }
+    fn get_base_currency(&self) -> Result<Option<String>> {
+        unimplemented!("performance reads take the shared base currency")
+    }
+    fn is_auto_update_check_enabled(&self) -> Result<bool> {
+        unimplemented!("not a performance setting")
+    }
+    fn is_sync_enabled(&self) -> Result<bool> {
+        unimplemented!("not a performance setting")
+    }
+    fn get_setting_value(&self, key: &str) -> Result<Option<String>> {
+        assert_eq!(key, crate::settings::RISK_FREE_RATE_PERCENT_KEY);
+        self.0.hold();
+        Ok(Some("4".to_string()))
+    }
+    async fn set_setting_value(&self, _: &str, _: &str) -> Result<()> {
+        unimplemented!("performance reads write no settings")
+    }
+}
+
+/// The risk-free rate is a stored setting: an account's and a benchmark's
+/// full read take it off the async worker, as they do the rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_risk_free_rate_is_read_off_the_async_worker() {
+    use crate::portfolio::performance::{PerformanceService, PerformanceServiceTrait};
+    let day = |d| chrono::NaiveDate::from_ymd_opt(2025, 1, d);
+    for read in ["account", "symbol", "replayed benchmark"] {
+        let harness = harness(scenario("NOM-TRADE-01").facts()).await;
+        harness
+            .coordinator
+            .run_job(request(), &SilentObserver)
+            .await
+            .expect("projection");
+        let (gate, started, release) = GatedValuations::new(harness.valuation_repo.clone());
+        let service = PerformanceService::new(
+            harness.base_currency.clone(),
+            harness.timezone.clone(),
+            harness.sources.clone(),
+            harness.valuation_repo.clone(),
+            harness.lot_repo.clone(),
+            Arc::new(GatedSettings(gate.clone())),
+        );
+
+        let task = tokio::spawn(async move {
+            let result = match read {
+                "account" => {
+                    service
+                        .calculate_performance_history("account", "acc-1", None, None, None, None)
+                        .await
+                }
+                "symbol" => {
+                    service
+                        .calculate_performance_history(
+                            "symbol",
+                            "msft",
+                            day(2),
+                            day(16),
+                            None,
+                            None,
+                        )
+                        .await
+                }
+                _ => {
+                    service
+                        .calculate_symbol_performance_replayed(
+                            "msft",
+                            day(2),
+                            day(16),
+                            &["acc-1".to_string()],
+                        )
+                        .await
+                }
+            };
+            result.map(|result| result.risk.risk_free_rate)
+        });
+        let releaser = release_when_started(started, release);
+        let rate = task.await.expect("read task").expect("performance read");
+        gate.close();
+        releaser.await.expect("releaser task");
+
+        assert_eq!(rate, Some(dec!(0.04)), "{read}");
+        assert!(
+            gate.released_in_time(),
+            "the {read} read held the async worker"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn performance_reads_leave_the_async_worker_free() {
     use crate::portfolio::performance::{PerformanceService, PerformanceServiceTrait};
@@ -3313,6 +3601,7 @@ async fn performance_reads_leave_the_async_worker_free() {
         harness.sources.clone(),
         gate.clone(),
         harness.lot_repo.clone(),
+        Arc::new(InMemorySettings::default()),
     );
 
     let read = tokio::spawn(async move {
@@ -3483,4 +3772,67 @@ async fn all_job_entry_points_await_completion_before_returning() {
         .update_all(MarketSyncMode::None, &observer)
         .await;
     assert_eq!(observer.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn replayed_benchmark_preserves_opening_timing_for_same_day_internal_transfer() {
+    use crate::portfolio::performance::{PerformanceService, PerformanceServiceTrait};
+    let yaml = r#"
+id: REPLAY-SAME-DAY-INTERNAL-TRANSFER
+title: benchmark replay after same-day buy and internal transfer
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-01-04 }
+accounts:
+  - { id: acc-a, currency: USD }
+  - { id: acc-b, currency: USD }
+assets:
+  - { id: vt, quote_ccy: USD }
+  - { id: spy, quote_ccy: USD }
+activities:
+  - { id: dep, account: acc-a, type: DEPOSIT, date: 2025-01-03T08:00:00Z, amount: 1000 }
+  - { id: buy, account: acc-a, type: BUY, asset: vt, date: 2025-01-03T09:00:00Z, quantity: 10, unit_price: 100, amount: 1000 }
+  - { id: out, account: acc-a, type: TRANSFER_OUT, asset: vt, date: 2025-01-03T10:00:00Z, quantity: 10, source_group_id: g }
+  - { id: in, account: acc-b, type: TRANSFER_IN, asset: vt, date: 2025-01-03T10:01:00Z, quantity: 10, source_group_id: g }
+quotes:
+  - { asset: vt, day: 2025-01-03, close: 100, currency: USD, source: MANUAL }
+  - { asset: vt, day: 2025-01-04, close: 100, currency: USD, source: MANUAL }
+  - { asset: spy, day: 2025-01-02, close: 90, currency: USD, source: MANUAL }
+  - { asset: spy, day: 2025-01-03, close: 100, currency: USD, source: MANUAL }
+  - { asset: spy, day: 2025-01-04, close: 100, currency: USD, source: MANUAL }
+"#;
+    let scenario: Scenario = serde_yaml::from_str(yaml).unwrap();
+    scenario.validate().unwrap();
+    let h = harness(scenario.facts()).await;
+    h.coordinator
+        .run_job(request(), &SilentObserver)
+        .await
+        .expect("projection");
+
+    let service = PerformanceService::new(
+        h.base_currency.clone(),
+        h.timezone.clone(),
+        h.sources.clone(),
+        h.valuation_repo.clone(),
+        h.lot_repo.clone(),
+        Arc::new(InMemorySettings::default()),
+    );
+    let end = chrono::NaiveDate::from_ymd_opt(2025, 1, 4);
+    let replayed = service
+        .calculate_symbol_performance_replayed(
+            "spy",
+            None,
+            end,
+            &["acc-a".to_string(), "acc-b".to_string()],
+        )
+        .await
+        .expect("replayed benchmark");
+
+    assert_eq!(
+        replayed
+            .returns
+            .money_weighted
+            .period
+            .expect("money-weighted benchmark return")
+            .round_dp(4),
+        dec!(0.1111)
+    );
 }

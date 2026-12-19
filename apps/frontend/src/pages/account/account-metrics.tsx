@@ -1,9 +1,10 @@
 import { useReturnMethod } from "@/hooks/use-return-method";
-import { performancePeriodPnl, presentedReturn } from "@/lib/performance";
-import { isValuationComplete } from "@/lib/valuation";
+import { accountAllTimeGain, performancePeriodPnl, presentedReturn } from "@/lib/performance";
 import { AccountValuation, CurrentValuationSplit, PerformanceResult } from "@/lib/types";
 import { cn, formatDate } from "@/lib/utils";
+import { useIsMobileViewport } from "@/hooks/use-platform";
 import { PerformanceGrid } from "@/pages/account/performance-grid";
+import { RiskDetailSheet } from "@/pages/performance/risk-detail-sheet";
 import {
   Button,
   Card,
@@ -32,11 +33,14 @@ import { CashBalanceDialog } from "./cash-balance-dialog";
 interface AccountMetricsProps {
   valuation?: AccountValuation | null;
   performance?: PerformanceResult | null;
+  /** Omitted for accounts without performance support. Null while unavailable. */
+  allTimePerformance?: PerformanceResult | null;
   cashCurrencySplit?: CurrentValuationSplit[];
   className?: string;
   compact?: boolean;
   isLoading?: boolean;
   isPerformanceLoading?: boolean;
+  isRecalculating?: boolean;
   performanceError?: string;
   /** HOLDINGS mode accounts should use the Update Holdings sheet. */
   hideBalanceEdit?: boolean;
@@ -46,6 +50,8 @@ interface AccountMetricsProps {
   isHoldingsMode?: boolean;
   /** The full history is selected. */
   isAllTime?: boolean;
+  /** Names the account in the risk details. */
+  accountName?: string;
   balanceWarning?: {
     label: string;
     onClick: () => void;
@@ -93,21 +99,26 @@ function CashCurrencyBreakdown({ cashCurrencySplit, displayCurrency }: CashCurre
 const AccountMetrics: React.FC<AccountMetricsProps> = ({
   valuation,
   performance,
+  allTimePerformance,
   cashCurrencySplit,
   className,
   compact = false,
   isLoading,
   isPerformanceLoading,
+  isRecalculating,
   performanceError,
   hideBalanceEdit = false,
   balanceEditDisabled = false,
   balanceLabel,
   isHoldingsMode = false,
   isAllTime = false,
+  accountName,
   balanceWarning,
 }) => {
   const dateFormatting = useDateFormatting();
   const [isEditingBalance, setIsEditingBalance] = useState(false);
+  const [isRiskOpen, setIsRiskOpen] = useState(false);
+  const isMobile = useIsMobileViewport();
 
   const { t } = useTranslation();
   const { returnView } = useReturnMethod();
@@ -134,6 +145,32 @@ const AccountMetrics: React.FC<AccountMetricsProps> = ({
       cashBalances={cashBalances ?? []}
       disabled={!canEditBalance}
       onClose={() => setIsEditingBalance(false)}
+    />
+  );
+  // Beside the card too, for the same reason.
+  const riskSheet = performance && (
+    <RiskDetailSheet
+      open={isRiskOpen}
+      onOpenChange={setIsRiskOpen}
+      result={performance}
+      itemName={accountName}
+      dateRangeLabel={
+        performance.period.startDate && performance.period.endDate
+          ? dateFormatting.formatCalendarDateRange(
+              performance.period.startDate,
+              performance.period.endDate,
+            )
+          : ""
+      }
+      lines={[
+        {
+          id: performance.scope.id,
+          name: accountName ?? "",
+          result: performance,
+          isActive: true,
+        },
+      ]}
+      isMobile={isMobile}
     />
   );
 
@@ -164,6 +201,7 @@ const AccountMetrics: React.FC<AccountMetricsProps> = ({
           </CardFooter>
         </Card>
         {balanceDialog}
+        {riskSheet}
       </>
     );
 
@@ -171,18 +209,35 @@ const AccountMetrics: React.FC<AccountMetricsProps> = ({
   const performanceCurrency = performance?.scope.currency || displayCurrency;
   const performancePnl = performancePeriodPnl(performance);
   const performanceReturn = presentedReturn(performance, returnView)?.value ?? null;
-  const allTimeReturnAmount = valuation.totalValue - valuation.netContribution;
-  const allTimeReturnValue = isValuationComplete(valuation.valueStatus) ? (
-    <GainAmount value={allTimeReturnAmount} currency={displayCurrency} className="text-sm" />
-  ) : (
+  const lifetimeCurrency = allTimePerformance?.scope.currency ?? displayCurrency;
+  const allTimeReturnAmount = accountAllTimeGain(valuation, allTimePerformance);
+  // A first-day deposit is already in the valuation before performance has
+  // two closes. Later, missing prices can hide gain without hiding flows.
+  const useStoredContribution =
+    allTimePerformance === undefined || allTimePerformance?.dataQuality.status === "noData";
+  const flows = allTimePerformance?.attribution;
+  const netContribution = useStoredContribution
+    ? valuation.netContribution
+    : flows && allTimePerformance?.amounts?.flows !== "missing"
+      ? flows.contributions - flows.distributions
+      : null;
+  const contributionCurrency = useStoredContribution ? displayCurrency : lifetimeCurrency;
+
+  const unavailable = (
     <span className="text-muted-foreground text-xs">{t("account:not_available")}</span>
   );
+  const allTimeReturnValue =
+    allTimeReturnAmount == null ? (
+      unavailable
+    ) : (
+      <GainAmount value={allTimeReturnAmount} currency={lifetimeCurrency} className="text-sm" />
+    );
   const unrealizedPnl = valuation.investmentMarketValue - valuation.costBasis;
   const canShowUnrealizedPnl = valuation.basisStatus === "complete";
   const unrealizedPnlValue = canShowUnrealizedPnl ? (
     <GainAmount value={unrealizedPnl} currency={displayCurrency} className="text-sm" />
   ) : (
-    <span className="text-muted-foreground text-xs">{t("account:not_available")}</span>
+    unavailable
   );
 
   // Book value includes position cost basis plus cash.
@@ -239,9 +294,12 @@ const AccountMetrics: React.FC<AccountMetricsProps> = ({
         },
         {
           label: t("account:net_contribution"),
-          value: (
-            <PrivacyAmount value={valuation?.netContribution || 0} currency={displayCurrency} />
-          ),
+          value:
+            netContribution == null ? (
+              unavailable
+            ) : (
+              <PrivacyAmount value={netContribution} currency={contributionCurrency} />
+            ),
         },
         {
           label: t("account:cost_basis"),
@@ -361,10 +419,15 @@ const AccountMetrics: React.FC<AccountMetricsProps> = ({
             isHoldingsMode={isHoldingsMode}
             isAllTime={isAllTime}
             returnView={returnView}
+            onOpenRisk={() => setIsRiskOpen(true)}
           />
         </CardContent>
         <CardFooter className="mt-auto flex flex-col items-start gap-1 px-3 pt-0 pb-3">
-          {performanceError ? (
+          {isRecalculating && !performanceError ? (
+            <p role="status" className="text-muted-foreground m-0 p-0 text-xs">
+              {t("common:globalEvents.calculatingPortfolioPerformance")}
+            </p>
+          ) : performanceError ? (
             <p className="text-muted-foreground m-0 p-0 text-xs">
               {lastUpdated && <>{t("account:last_updated", { date: lastUpdated })}</>}
             </p>
@@ -391,6 +454,7 @@ const AccountMetrics: React.FC<AccountMetricsProps> = ({
         </CardFooter>
       </Card>
       {balanceDialog}
+      {riskSheet}
     </>
   );
 };

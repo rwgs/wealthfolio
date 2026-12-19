@@ -7,8 +7,8 @@ use crate::arith;
 use crate::model::*;
 
 use super::{
-    PeriodFlow, ReturnSample, RiskSample, TwrComputation, DAYS_PER_YEAR, MIN_ANNUALIZATION_DAYS,
-    MIN_RETURN_BASE,
+    PeriodFlow, ReturnSample, RiskFreeRate, RiskSample, TwrComputation, DAYS_PER_YEAR,
+    MIN_ANNUALIZATION_DAYS, MIN_RETURN_BASE,
 };
 
 /// One in every `N` observations falls in the tail at each VaR confidence level,
@@ -212,7 +212,17 @@ pub(super) fn annualize(
     end: NaiveDate,
     value: Option<Decimal>,
 ) -> Option<Decimal> {
-    if (end - start).num_days() < MIN_ANNUALIZATION_DAYS {
+    annualize_from(MIN_ANNUALIZATION_DAYS, start, end, value)
+}
+
+/// `annualize` with the shortest span that counts as a year given.
+pub(super) fn annualize_from(
+    min_days: i64,
+    start: NaiveDate,
+    end: NaiveDate,
+    value: Option<Decimal>,
+) -> Option<Decimal> {
+    if (end - start).num_days() < min_days {
         return None;
     }
     value.and_then(|v| annualized_return(start, end, v).map(|a| a.round_dp(STORED_PRECISION)))
@@ -305,20 +315,42 @@ pub(super) fn volatility(samples: &[RiskSample]) -> Option<Decimal> {
     Some((period * factor).round_dp(STORED_PRECISION))
 }
 
+/// A yearly rate in log terms, `ln(1 + rate)`: a period earns its share of
+/// it by the calendar days it covers, as `periods_per_year` counts them.
+/// `None` for a rate of -100% or less, which has no log return.
+pub(super) fn yearly_log_rate(rate: Decimal) -> Option<Decimal> {
+    let factor = Decimal::ONE + rate;
+    if factor <= Decimal::ZERO {
+        return None;
+    }
+    // `ln_1p` keeps a small rate's digits that `1 + rate` would round away.
+    // Nearer -100%, the rate's own float loses the factor's digits instead,
+    // so the factor, which Decimal holds exactly, takes the logarithm.
+    let log = if rate > dec!(-0.5) {
+        rate.to_f64()?.ln_1p()
+    } else {
+        factor.to_f64()?.ln()
+    };
+    Decimal::from_f64(log)
+}
+
 /// Annualised downside deviation of the same log returns `volatility` reads:
-/// the root mean square of the losses below zero, averaged over every
-/// observation, scaled the same way. `None` without a loss to measure.
-/// Unrounded: it is only a divisor, and rounding a small one to zero would
-/// withhold a ratio that exists.
-fn downside_deviation(samples: &[RiskSample]) -> Option<Decimal> {
+/// the root mean square of each return's shortfall below its period's share
+/// of `log_rate` (a yearly rate from `yearly_log_rate`; zero without one),
+/// averaged over every observation, scaled the same way. `None` without a
+/// shortfall to measure. Unrounded: it is only a divisor, and rounding a
+/// small one to zero would withhold a ratio that exists.
+fn downside_deviation(samples: &[RiskSample], log_rate: Decimal) -> Option<Decimal> {
     let (usable, log_returns) = usable_log_returns(samples);
     if log_returns.len() < 2 {
         return None;
     }
-    let sum_squared: Decimal = log_returns
+    let sum_squared: Decimal = usable
         .iter()
-        .filter(|r| r.is_sign_negative())
-        .map(|r| r * r)
+        .zip(&log_returns)
+        .map(|(sample, r)| *r - log_rate * Decimal::from(sample.period_days) / DAYS_PER_YEAR)
+        .filter(|shortfall| shortfall.is_sign_negative())
+        .map(|shortfall| shortfall * shortfall)
         .sum();
     let period = (sum_squared / Decimal::from(log_returns.len())).sqrt()?;
     if period.is_zero() {
@@ -328,14 +360,30 @@ fn downside_deviation(samples: &[RiskSample]) -> Option<Decimal> {
     Some(period * factor)
 }
 
-/// `annualized_return` is the annualised return the caller reports for the
-/// same window. Calmar, Sterling, Sharpe and Sortino divide it, so they agree with it
-/// and are absent whenever it is: when the return is unknown, or the window
-/// is too short to annualise.
+/// The annualised return the ratios divide, or why there is none: a window
+/// shorter than `min_days`, or a return missing over a longer one.
+pub(super) fn ratio_return(
+    annualized: Option<Decimal>,
+    start: NaiveDate,
+    end: NaiveDate,
+    min_days: i64,
+) -> Result<Decimal, RatioNote> {
+    annualized.ok_or(if (end - start).num_days() < min_days {
+        RatioNote::UnderAYear
+    } else {
+        RatioNote::IncompleteHistory
+    })
+}
+
+/// `ratio_return` is the annualised return the caller reports for the same
+/// window, or why it has none. Calmar, Sterling, Sharpe and Sortino divide it, so they
+/// agree with it and are absent, with that reason, whenever it is. Sharpe and
+/// Sortino divide the part of it above `risk_free`.
 pub(super) fn risk_from_samples(
     samples: &[RiskSample],
     opening_date: Option<NaiveDate>,
-    annualized_return: Option<Decimal>,
+    ratio_return: Result<Decimal, RatioNote>,
+    risk_free: RiskFreeRate,
 ) -> Risk {
     let returns: Vec<Decimal> = samples.iter().map(|sample| sample.simple_return).collect();
     // VaR and the shape read beside it come only from a daily series long
@@ -362,7 +410,11 @@ pub(super) fn risk_from_samples(
         var_method: (tail_95.is_some() || tail_99.is_some()).then_some(VarMethod::Historical),
         skewness: daily_tail.then(|| skewness(&returns)).flatten(),
         excess_kurtosis: daily_tail.then(|| excess_kurtosis(&returns)).flatten(),
-        period_count: Some(returns.len()),
+        period_count: Some(samples.len()),
+        risk_free_rate: match risk_free {
+            RiskFreeRate::Zero => None,
+            RiskFreeRate::Yearly(rate) | RiskFreeRate::OtherCurrency(rate) => Some(rate),
+        },
         ..Risk::default()
     };
     if samples.is_empty() {
@@ -420,7 +472,8 @@ pub(super) fn risk_from_samples(
         }
     }
     let duration_end = recovery_date.unwrap_or(trough_date);
-    risk.max_drawdown = Some(max_drawdown.round_dp(STORED_PRECISION));
+    let max_drawdown = max_drawdown.round_dp(STORED_PRECISION);
+    risk.max_drawdown = Some(max_drawdown);
     risk.peak_date = Some(max_peak_date);
     risk.trough_date = Some(trough_date);
     risk.recovery_date = recovery_date;
@@ -433,13 +486,75 @@ pub(super) fn risk_from_samples(
         .and_then(|sum| arith::div(sum, Decimal::from(covered_days)))
         .and_then(|mean| mean.sqrt())
         .map(|value| value.round_dp(STORED_PRECISION));
-    // Sharpe and Sortino take the risk-free rate as zero.
-    if let Some(annualized) = annualized_return {
-        let (calmar, sterling) = drawdown_ratios(annualized, max_drawdown);
-        risk.calmar_ratio = calmar;
-        risk.sterling_ratio = sterling;
-        risk.sharpe_ratio = return_over(annualized, risk.volatility);
-        risk.sortino_ratio = return_over(annualized, downside_deviation(samples));
+    let annualized = match ratio_return {
+        Ok(annualized) => annualized,
+        Err(note) => {
+            risk.calmar_unavailable_reason = Some(note);
+            risk.sharpe_unavailable_reason = Some(note);
+            risk.sortino_unavailable_reason = Some(note);
+            return risk;
+        }
+    };
+    let (calmar, sterling) = drawdown_ratios(annualized, max_drawdown);
+    risk.calmar_ratio = calmar;
+    risk.sterling_ratio = sterling;
+    if max_drawdown.is_zero() {
+        risk.calmar_unavailable_reason = Some(RatioNote::NoDrawdown);
+    }
+    // The series' own history comes first: a loss of 100% or more is in the
+    // return but has no log return, so the deviations leave it out and cannot
+    // divide that return.
+    if usable_log_returns(samples).1.len() < samples.len() {
+        risk.sharpe_unavailable_reason = Some(RatioNote::TotalLoss);
+        risk.sortino_unavailable_reason = Some(RatioNote::TotalLoss);
+        return risk;
+    }
+    // Neither deviation can be taken from a single return.
+    if samples.len() < 2 {
+        risk.sharpe_unavailable_reason = Some(RatioNote::IncompleteHistory);
+        risk.sortino_unavailable_reason = Some(RatioNote::IncompleteHistory);
+        return risk;
+    }
+    // Sharpe and Sortino measure the return above the risk-free rate: 0%
+    // without one. A rate set for another currency says nothing about what
+    // cash in this series' currency earns.
+    let rate = match risk_free {
+        RiskFreeRate::Zero => Decimal::ZERO,
+        RiskFreeRate::Yearly(rate) => rate,
+        RiskFreeRate::OtherCurrency(_) => {
+            risk.sharpe_unavailable_reason = Some(RatioNote::OtherCurrency);
+            risk.sortino_unavailable_reason = Some(RatioNote::OtherCurrency);
+            return risk;
+        }
+    };
+    // Nor has a rate of -100% or less a log return, which Sortino's target is
+    // taken from.
+    let Some(log_rate) = yearly_log_rate(rate) else {
+        risk.sharpe_unavailable_reason = Some(RatioNote::TotalLoss);
+        risk.sortino_unavailable_reason = Some(RatioNote::TotalLoss);
+        return risk;
+    };
+    let excess = annualized - rate;
+    // Sharpe divides the volatility shown, so it is the slope of the line
+    // from the rate through the series on the risk and return map. Returns
+    // less each period's share of a fixed rate vary as much when the periods
+    // are equal, as calendar-daily ones are; a trading-day series' weekends
+    // would move that volatility a little.
+    risk.sharpe_ratio = return_over(excess, risk.volatility);
+    if risk
+        .volatility
+        .is_none_or(|volatility| volatility.is_zero())
+    {
+        risk.sharpe_unavailable_reason = Some(RatioNote::NoVolatility);
+    }
+    let downside = downside_deviation(samples, log_rate);
+    risk.sortino_ratio = return_over(excess, downside);
+    if downside.is_none() {
+        risk.sortino_unavailable_reason = Some(if rate.is_zero() {
+            RatioNote::NoLosses
+        } else {
+            RatioNote::NoneBelowRiskFree
+        });
     }
     risk
 }

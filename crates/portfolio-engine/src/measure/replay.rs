@@ -6,9 +6,33 @@ use crate::error::EngineError;
 use crate::model::*;
 use crate::value::{aggregate_scope, has_started, Window};
 
-use super::money_weighted::{money_weighted_return, opening_index, opening_money, Opening};
-use super::twr::{annualize, period_flows, risk_from_samples, tail_gap};
-use super::{build_result, check_window, data_quality, empty_response, MeasureInputs, RiskSample};
+use super::money_weighted::{
+    exit_date, money_weighted_return, opening_capital, opening_index, Opening,
+};
+use super::twr::{annualize_from, period_flows, ratio_return, risk_from_samples, tail_gap};
+use super::{
+    build_result, check_window, data_quality, empty_response, MeasureInputs, RiskFreeRate,
+    RiskSample, MIN_ANNUALIZATION_DAYS,
+};
+
+/// A price series has closes on trading days only, so a year asked from a
+/// weekend or a holiday opens on the next close and ends on the last one: a
+/// few days under a year of closes for a full year's window. It annualises
+/// from this many days short of one.
+const PRICE_SERIES_YEAR_SLACK_DAYS: i64 = 7;
+
+fn annualize_price_series(
+    start: NaiveDate,
+    end: NaiveDate,
+    total_return: Decimal,
+) -> Option<Decimal> {
+    annualize_from(
+        MIN_ANNUALIZATION_DAYS - PRICE_SERIES_YEAR_SLACK_DAYS,
+        start,
+        end,
+        Some(total_return),
+    )
+}
 
 /// A price series has no cash flows, so its time-weighted and
 /// money-weighted returns are both the price return.
@@ -20,7 +44,7 @@ fn price_returns(
 ) -> Returns {
     let view = ReturnView {
         period: Some(total_return.round_dp(STORED_PRECISION)),
-        annualized: annualize(start, end, Some(total_return)),
+        annualized: annualize_price_series(start, end, total_return),
         series,
         unavailable_reason: None,
     };
@@ -34,11 +58,13 @@ fn price_returns(
 /// Symbol performance from a price series (legacy
 /// `calculate_symbol_performance`): chained daily price returns, no cash
 /// flows, so only the value return and risk are meaningful. `points` must be
-/// sorted by date with one close per day.
+/// sorted by date with one close per day. `risk_free` is the rate Sharpe and
+/// Sortino measure against, for the series' `currency`.
 pub fn measure_price_series(
     scope: &str,
     currency: &Currency,
     points: &[(NaiveDate, Decimal)],
+    risk_free: RiskFreeRate,
 ) -> PerformanceResult {
     let requested_start = points.first().map(|(d, _)| *d);
     let requested_end = points.last().map(|(d, _)| *d);
@@ -126,9 +152,17 @@ pub fn measure_price_series(
             Some(start_date),
             // The ratios pair this return with the samples' deviations, so
             // they need samples that cover it.
-            (!samples_broken)
-                .then(|| annualize(start_date, end_date, Some(total_return)))
-                .flatten(),
+            if samples_broken {
+                Err(RatioNote::IncompleteHistory)
+            } else {
+                ratio_return(
+                    annualize_price_series(start_date, end_date, total_return),
+                    start_date,
+                    end_date,
+                    MIN_ANNUALIZATION_DAYS - PRICE_SERIES_YEAR_SLACK_DAYS,
+                )
+            },
+            risk_free,
         ),
         data_quality(
             vec![QualityNote::SymbolPriceOnly],
@@ -164,6 +198,8 @@ pub struct ScopeCashFlows {
     pub invested_before_opening: bool,
     /// `(date, inflow, outflow)`, both legs non-negative.
     pub flows: Vec<(NaiveDate, Decimal, Decimal)>,
+    /// Sorted closes after a full scope withdrawal, excluding the exit itself.
+    pub idle_days: Vec<NaiveDate>,
 }
 
 /// The scope's opening capital and dated flows over `window`, on the same
@@ -201,7 +237,7 @@ pub fn scope_cash_flows(
         return Ok(None);
     }
     let baseline = inputs.attribution_baseline(false, window.start, &started);
-    inputs.stamp_opening_flow(&started, baseline, &mut history);
+    let opening = inputs.stamp_opening_flow(&started, baseline, &mut history);
     // An unvalued endpoint leaves the scope's own money-weighted return
     // unavailable: its partial value is not capital to replay.
     if [history.first(), history.last()]
@@ -213,14 +249,12 @@ pub fn scope_cash_flows(
     }
     let all_flows = period_flows(&history);
     // The replay opens where the scope's own money-weighted return does.
-    let Ok((start_index, opening)) =
-        opening_index(&history, &all_flows, Opening::for_baseline(false, baseline))
-    else {
+    let Ok((start_index, opening)) = opening_index(&history, &all_flows, opening) else {
         return Ok(None);
     };
     let first = &history[start_index];
     let (opening_capital, opening_outflow) = match opening {
-        Opening::Contribution => opening_money(first),
+        Opening::Contribution => opening_capital(first),
         Opening::Close => (first.total_value_base, Decimal::ZERO),
     };
     // A flow without a known amount leaves the scope's own money-weighted
@@ -231,12 +265,22 @@ pub fn scope_cash_flows(
     {
         return Ok(None);
     }
-    let flows = all_flows
-        .into_iter()
-        .skip(start_index)
-        .filter(|f| f.source.has_known_amount() && (!f.inflow.is_zero() || !f.outflow.is_zero()))
-        .map(|f| (f.date, f.inflow, f.outflow))
-        .collect();
+    let mut flows = Vec::new();
+    let mut idle_days = Vec::new();
+    let mut exited_on =
+        (!opening_outflow.is_zero() && first.total_value_base.is_zero()).then_some(first.date);
+    for (day, flow) in history[start_index + 1..]
+        .iter()
+        .zip(&all_flows[start_index..])
+    {
+        exited_on = exit_date(exited_on, day, flow);
+        if exited_on.is_some_and(|exit| exit < day.date) {
+            idle_days.push(day.date);
+        }
+        if flow.source.has_known_amount() && (!flow.inflow.is_zero() || !flow.outflow.is_zero()) {
+            flows.push((flow.date, flow.inflow, flow.outflow));
+        }
+    }
     let end_date = history.last().map_or(first.date, |day| day.date);
     Ok(Some(ScopeCashFlows {
         opening_date: first.date,
@@ -244,6 +288,7 @@ pub fn scope_cash_flows(
         opening_capital,
         opening_outflow,
         invested_before_opening: opening == Opening::Contribution,
+        idle_days,
         flows,
     }))
 }
@@ -299,8 +344,9 @@ pub fn measure_price_series_replayed(
     points: &[(NaiveDate, Decimal)],
     earlier: Option<(NaiveDate, Decimal)>,
     cash: &ScopeCashFlows,
+    risk_free: RiskFreeRate,
 ) -> PerformanceResult {
-    let mut result = measure_price_series(scope, currency, points);
+    let mut result = measure_price_series(scope, currency, points, risk_free);
     if result.returns.twr.period.is_none() {
         return result;
     }
@@ -312,11 +358,9 @@ pub fn measure_price_series_replayed(
     result.returns.money_weighted = match replay_history(&replayable, cash) {
         Ok(history) => {
             let flows = period_flows(&history);
-            let replayed = money_weighted_return(&history, &flows, true, Opening::Close);
-            let annualized = replayed
-                .start
-                .zip(history.last())
-                .and_then(|(start, last)| annualize(start, last.date, replayed.period));
+            let replayed =
+                money_weighted_return(&history, &flows, true, Opening::Close, &cash.idle_days);
+            let annualized = replayed.annualized();
             let mut series = replayed.series;
             // When the opening day's deposits were anchored on the calendar day
             // before, drop that synthetic 0 % point so the benchmark's curve
@@ -347,8 +391,9 @@ pub fn measure_price_series_unreplayed(
     scope: &str,
     currency: &Currency,
     points: &[(NaiveDate, Decimal)],
+    risk_free: RiskFreeRate,
 ) -> PerformanceResult {
-    let mut result = measure_price_series(scope, currency, points);
+    let mut result = measure_price_series(scope, currency, points, risk_free);
     if result.returns.twr.period.is_some() {
         result.returns.money_weighted =
             ReturnView::unavailable(QualityNote::BenchmarkReplayUnavailable);
